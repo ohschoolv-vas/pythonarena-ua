@@ -8,7 +8,7 @@ import proTrack from "./scripts/pro-track/vite-plugin.mjs";
 // from public/engine (scripts/copy-engine.mjs) and keeps it in Cache Storage.
 export default defineConfig({
   base: process.env.BASE_PATH ?? "/",
-  plugins: [react(), proTrack(__dirname)],
+  plugins: [react(), proTrack(import.meta.dirname)],
   worker: { format: "es" },
   // The harness (src/engine/arena.py) is imported as text with ?raw.
   assetsInclude: [],
@@ -16,9 +16,9 @@ export default defineConfig({
     target: "es2022",
     // The lesson page's chunk holds the code editor (CodeMirror), about 530 kB before compression.
     chunkSizeWarningLimit: 600,
-    rollupOptions: {
+    rolldownOptions: {
       input: {
-        main: resolve(__dirname, "index.html"),
+        main: resolve(import.meta.dirname, "index.html"),
       },
     },
   },

@@ -228,8 +228,11 @@ function Main({ children }: { children: ReactNode }) {
 
 export default function App() {
   useAppearance();
+  // useTransitions={false}: each address change is rendered at once, as React Router 6 did. With
+  // transitions (7's default) quick changes can be rendered together, so a share link opened again
+  // right after "Back to my program" dropped it looks to the Playground as if the address never changed.
   return (
-    <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, "")}>
+    <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, "")} useTransitions={false}>
       <RouteChange />
       <a className="skip-link" href="#main">
         Skip to content
