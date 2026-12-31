@@ -1,0 +1,163 @@
+name: Sync upstream via PR
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Міняй URL лише тоді, коли змінилася адреса оригінального проєкту.
+      UPSTREAM: https://github.com/AntonyPerez0/pythonarena.git
+      BASE: main
+      PREFIX: sync/pythonarena-
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check existing sync PRs
+        id: pending
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Не перезаписуємо ручні виправлення у відкритому PR.
+          pending=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=$BASE&per_page=100" \
+            --jq '.[] | select(.head.repo.id == .base.repo.id) |
+                  select(.head.ref == "upstream-sync" or (.head.ref | startswith("sync/pythonarena-"))) | .html_url')
+          if [[ -n "$pending" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            printf '### Спочатку заверши або закрий відкритий PR\n\n%s\n' "$pending" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Fetch upstream and prepare a review branch
+        if: steps.pending.outputs.skip != 'true'
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git fetch --no-tags "$UPSTREAM" refs/heads/main; then
+            echo "::error::Перевір доступ до $UPSTREAM і наявність гілки main в оригіналі."
+            exit 1
+          fi
+          tip=$(git rev-parse 'FETCH_HEAD^{commit}')
+          base=$(git rev-parse HEAD)
+          branch="${PREFIX}${tip:0:12}"
+          echo "Upstream: $tip" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if ! common=$(git merge-base "$base" "$tip"); then
+            echo "::error::Немає спільного предка. Перевір URL upstream і походження форку."
+            exit 1
+          fi
+          if [[ "$common" == "$tip" ]]; then
+            echo "Ці коміти upstream уже є в main." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          merged=$(gh pr list --repo "$GH_REPO" --base "$BASE" --head "$branch" --state merged --limit 1 --json url --jq '.[0].url // empty')
+          if [[ -n "$merged" ]]; then
+            echo "Для цієї версії вже прийнято PR $merged" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Показуємо зміни в автоматизації окремо. Не переносимо чужі workflows.
+          workflow_diff=$(git diff --name-status "$common" "$tip" -- .github/workflows)
+          if [[ -n "$workflow_diff" ]]; then
+            printf '\n### Окремо переглянь зміни workflows в оригіналі\n\n[Порівняння](%s/compare/%s...%s)\n\n' "${UPSTREAM%.git}" "$common" "$tip" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          changed=$(git diff --name-only --no-renames "$common" "$tip" -- . ':(exclude).github/workflows/**')
+          if [[ -z "$changed" ]]; then
+            echo "Немає змін для перенесення поза .github/workflows/." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Працюємо тільки з індексом Git. Файли upstream не запускаються.
+          # Батьком нового коміту залишається справжній коміт upstream.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/pythonarena-sync.index"
+          git read-tree "$tip"
+          git restore --source="$base" --staged -- .github/workflows
+          tree=$(git write-tree)
+          git diff --exit-code --quiet "$base" "$tree" -- .github/workflows
+          echo "### Зміни від оригіналу, які варто перевірити" >> "$GITHUB_STEP_SUMMARY"
+          echo "Порівняння upstream з попередньою спільною версією. Перелік фактичних змін форку дивись у PR." >> "$GITHUB_STEP_SUMMARY"
+          git diff --shortstat "$common" "$tip" -- . ':(exclude).github/workflows/**' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$tree" == "$(git rev-parse "$base^{tree}")" ]]; then
+            echo "Вміст збігається з main. PR не потрібен." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "tip=$tip" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "common=$common" >> "$GITHUB_OUTPUT"
+
+      - name: Publish a new branch without overwriting previous work
+        if: steps.prepare.outputs.branch != ''
+        shell: bash
+        env:
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+          TIP: ${{ steps.prepare.outputs.tip }}
+          TREE: ${{ steps.prepare.outputs.tree }}
+        run: |
+          set -euo pipefail
+          existing=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [[ -n "$existing" ]]; then
+            # Наприклад, попередній запуск створив гілку, але не мав права відкрити PR.
+            git fetch --no-tags origin "refs/heads/$BRANCH"
+            git merge-base --is-ancestor "$TIP" FETCH_HEAD || {
+              echo "::error::Гілка $BRANCH має інше походження. Її залишено без змін."
+              exit 1
+            }
+            echo "Гілка вже існує. Зберігаю поточні виправлення." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            candidate="$TIP"
+            if [[ "$TREE" != "$(git rev-parse "$TIP^{tree}")" ]]; then
+              candidate=$(git commit-tree "$TREE" -p "$TIP" -m "Keep the fork's GitHub Actions workflows")
+            fi
+            git push origin "$candidate:refs/heads/$BRANCH"
+          fi
+
+      - name: Create pull request in the fork
+        if: steps.prepare.outputs.branch != ''
+        shell: bash
+        env:
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+          TIP: ${{ steps.prepare.outputs.tip }}
+          COMMON: ${{ steps.prepare.outputs.common }}
+        run: |
+          set -euo pipefail
+          compare="$GITHUB_SERVER_URL/$GH_REPO/compare/$BASE...$BRANCH?expand=1"
+          body="$RUNNER_TEMP/pythonarena-sync.md"
+          cat > "$body" <<BODY
+          Оновлення з [AntonyPerez0/pythonarena](${UPSTREAM%.git}/commit/$TIP).
+
+          - Перевір українську локалізацію, документацію та vite.config.ts.
+          - Файли .github/workflows/ взято з main форку. [Зміни в оригіналі](${UPSTREAM%.git}/compare/$COMMON...$TIP) переглянь окремо.
+          - Якщо є конфлікти, розв'яжи їх у цій гілці й перевір результат.
+          - Для збереження історії upstream вибери **Create a merge commit**, якщо доступно.
+          BODY
+
+          if ! url=$(gh pr create --repo "$GH_REPO" --base "$BASE" --head "$BRANCH" --title "Sync Python Arena upstream (${TIP:0:12})" --body-file "$body"); then
+            echo "::error::Не вдалося відкрити PR. Перевір повідомлення gh і дозвіл Actions на створення PR."
+            echo "[Створити PR вручну]($compare)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "### [Перевірити Pull Request]($url)" | tee -a "$GITHUB_STEP_SUMMARY"
